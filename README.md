@@ -1,10 +1,11 @@
 # DeepSeek Worker UI
 
-Cloudflare Workers 上的极简 AI 聊天前端，把请求代理到 NVIDIA 的兼容 OpenAI 接口（`integrate.api.nvidia.com`）。零依赖、零构建。
+Cloudflare Workers 上的极简 AI 聊天前端，把请求代理到两套 OpenAI 兼容上游（NVIDIA NIM / 书生·端砚），可随时切换。零依赖、零构建。
 
 ## 功能
 
-- 多模型下拉切换（模型白名单由后端下发，前端拿不到 `persona` 映射）
+- **两套服务商一键切换**：顶栏「服务商」下拉在 NVIDIA NIM 与书生·端砚之间切换，各自记住上次选的模型
+- 多模型下拉切换（NVIDIA 用静态白名单；端砚从它的 `/v1/models` 动态拉取，所以模型上下线不用重新部署）
 - 流式输出 + 精确 token 统计（上游返回 usage 时显示 prompt/completion/speed，否则给出估算值）
 - 生成中可点 **停止** 中断（同时取消上游请求，避免继续计费）
 - 每条回复支持 **复制**；最后一条支持 **重新生成**（丢弃该条回复后重新请求，不会重复添加提问）
@@ -18,8 +19,8 @@ Cloudflare Workers 上的极简 AI 聊天前端，把请求代理到 NVIDIA 的�
 ## 目录
 
 ```
-src/worker.js        Worker 入口：/api/chat 代理 + 动态 /config.js
-src/config.js        模型列表、默认模型、内置人格模板（要改的都在这里）
+src/worker.js        Worker 入口：/api/chat 代理 + /api/models 模型目录 + 动态 /config.js
+src/config.js        服务商配置、模型列表、默认模型、内置人格模板（要改的都在这里）
 public/index.html    页面结构
 public/app.js        前端全部逻辑
 public/sse.js        带缓冲的 SSE 解析器（跨 chunk 拆行也能正确解析）
@@ -35,17 +36,20 @@ wrangler.toml        Workers 配置（ASSETS 绑定 + run_worker_first）
 ```bash
 npm i -g wrangler
 wrangler login
-wrangler secret put NVIDIA_API_KEY   # 填你的 NVIDIA key
+wrangler secret put NVIDIA_API_KEY   # NVIDIA NIM 的 key（必需）
+wrangler secret put INTERN_API_KEY   # 书生·端砚的 key（可选，不配则第二套不可用）
 wrangler deploy
 ```
 
-部署完成后直接打开 Worker 地址即可使用。
+部署完成后直接打开 Worker 地址即可使用。**两个 key 都只存在 Worker 的环境变量里**，不在代码、不在前端、也不在仓库里。
 
 ## 想改的东西
 
 | 想改什么 | 改哪里 |
 |---|---|
-| 默认模型 | `src/config.js` → `DEFAULT_MODEL` |
+| 默认服务商 | `src/config.js` → `DEFAULT_PROVIDER` |
+| 新增/修改服务商 | `src/config.js` → `PROVIDERS`（`baseUrl` / `secretName` / `supportsUsage` / `modelSource`） |
+| 默认模型 | `src/config.js` → `DEFAULT_MODEL`（仅对 NVIDIA 生效） |
 | 可选模型 | `src/config.js` → `MODELS`（`id` 必须存在于上游；`persona` 决定用哪份内置模板）。改完跑 `npm run check:models` 核对 |
 | 内置人格 | `src/config.js` → `PROMPT_1` ~ `PROMPT_4` |
 | 上下文条数/字数上限 | `src/worker.js` → `MAX_MESSAGES` / `MAX_TOTAL_CHARS` / `MAX_MESSAGE_CHARS` |
@@ -60,20 +64,20 @@ wrangler deploy
 
 ```bash
 # Windows PowerShell: $env:NVIDIA_API_KEY="sk-xxx"
-NVIDIA_API_KEY=sk-xxx node dev-server.mjs
+NVIDIA_API_KEY=sk-xxx INTERN_API_KEY=xxx node dev-server.mjs
 # 打开 http://localhost:8788
 ```
 
-不带 key 时页面照常打开，只是发送会返回 500（用于验证 UI）。
+不带 key 时页面照常打开，只是发送会返回 500（用于验证 UI）。本地也可以把 key 写进 `.dev.vars`（已在 `.gitignore` 里，不会被提交）。
 
 ## 自测
 
 ```bash
 npm i        # 只为测试装 jsdom，部署不需要
 npm test     # = 下面三条
-node test/run-tests.mjs    # 37 项：SSE 解析器 + Worker 路由/校验/裁剪/限流/524 重试/持续预设/模型白名单
+node test/run-tests.mjs    # 45 项：SSE 解析器 + Worker 路由/双服务商/模型目录/裁剪/限流/524 重试/持续预设
 node test/docs-test.mjs    # 23 项：docx / doc 正文提取（样本由 test/fixtures.mjs 现场构造）
-node test/dom-test.mjs     # 25 项：jsdom 里跑真实前端交互（发送/停止/回退/撤销/预设/上传）
+node test/dom-test.mjs     # 29 项：jsdom 里跑真实前端交互（发送/停止/回退/撤销/预设/切换服务商/上传）
 ```
 
 模型 ID 会随 NVIDIA 目录变动，另有一个**不需要 API key** 的体检脚本：
@@ -82,7 +86,21 @@ node test/dom-test.mjs     # 25 项：jsdom 里跑真实前端交互（发送/�
 npm run check:models        # = node test/check-models.mjs
 ```
 
-它会读取官方 `GET /v1/models`，逐个探测 `src/config.js` 里的 ID（401 = 可用、410 = 已下线、404 = ID 不存在），发现失效会以非零状态退出，方便挂到定时任务里。
+它会读取官方 `GET /v1/models`，逐个探测 `src/config.js` 里的 ID（401 = 可用、410 = 已下线、404 = ID 不存在），发现失效会以非零状态退出，方便挂到定时任务里。若本地设了 `INTERN_API_KEY`，还会顺带列出书生·端砚当前的模型目录。
+
+## 两套服务商
+
+| | NVIDIA NIM | 书生·端砚 Intern InkStone |
+|---|---|---|
+| Base URL | `https://integrate.api.nvidia.com/v1` | `https://discovery-api.intern-ai.org.cn/v1` |
+| 协议 | OpenAI 兼容 | OpenAI 兼容（平台另有 Anthropic 协议入口，本项目只用 OpenAI 那个） |
+| Key 环境变量 | `NVIDIA_API_KEY` | `INTERN_API_KEY` |
+| 模型来源 | `src/config.js` 静态表（含 `persona` 映射） | 运行时从 `/v1/models` 拉取，缓存 5 分钟 |
+| `stream_options.include_usage` | 发送（能显示精确 token 统计） | 不发送（保守兼容）；统计走前端估算 |
+
+**端砚 API Key 怎么来**：登录 [discovery.intern-ai.org.cn](https://discovery.intern-ai.org.cn/) 后进「墨点计划 / Token Plan」控制台，在 **API Key** 区域创建并复制。它是能单独吊销的专用凭证，别把账号主密码写进任何配置。
+
+切到端砚时，前端先请求 `/api/models?provider=intern` 拿列表；Worker 会过滤掉 embedding / 安全 / 语音，以及 `claude` 系（该平台走另一套协议）模型，只留能用于 `/v1/chat/completions` 的。没配 `INTERN_API_KEY` 时会明确提示，不会静默失败。
 
 ## 常见错误
 
@@ -90,7 +108,9 @@ npm run check:models        # = node test/check-models.mjs
 |---|---|---|
 | `请求失败（504）/ 上游超时 524` | NVIDIA 源站 100 秒没返回首个 token，通常是上下文太长、附件太大，或该模型在排队 | 清空/缩短对话、减少附件、换模型；Worker 已自动重试一次，仍失败就是上游问题 |
 | `请求失败（429）` | 本地限流（60 次/分钟）或上游限流 | 等一分钟；调 `src/worker.js` 的 `RATE_MAX` |
-| `上游拒绝访问（401/403）` | `NVIDIA_API_KEY` 无效或无该模型权限 | 重新 `wrangler secret put NVIDIA_API_KEY` |
+| `上游拒绝访问（401/403）` | 对应服务商的 Key 无效或无该模型权限 | 重新 `wrangler secret put` 错误提示里点名的那个 secret |
+| `书生·端砚 的 API Key 未配置` | 没执行 `wrangler secret put INTERN_API_KEY` | 配好后重新部署；或切回 NVIDIA |
+| `端砚 模型加载失败` | Key 无效、额度用尽或目录接口抖动 | 看提示里的 detail；先在控制台确认 Key 有效 |
 | `上游返回 400` | 消息格式或模型不支持（例如 `stream_options`） | 看响应体里的 detail |
 | `上游返回 410 Gone` | 该模型已被 NVIDIA 正式下线（EOL） | 跑 `npm run check:models`，把失效 ID 换成仍在目录里的模型 |
 | 上传提示「设了打开密码」 | 加密的 Office 文档会被存成 OLE 容器，不是 zip | 在 Word 里去掉打开密码后另存为 .docx |
@@ -123,3 +143,4 @@ npm run check:models        # = node test/check-models.mjs
 - 单次请求超过 `MAX_TOTAL_CHARS` 时会从最早的消息开始裁剪，保证请求不撑爆上游上下文。
 - 限流基于 isolate 内存，属于尽力而为的软限制；需要严格限额请自行接 Durable Objects 或 KV。
 - 设置面板在手机端可独立上下滑动（打开时锁定背景滚动）；点顶栏「＋ 管理预设…」会自动定位到预设卡片。
+- **密钥安全**：所有 API Key 只通过 Worker secret 注入（`NVIDIA_API_KEY` / `INTERN_API_KEY`），前端只拿到服务商名称和模型 ID。切勿把 Key 或账号密码写进源码、README 或提交到仓库。

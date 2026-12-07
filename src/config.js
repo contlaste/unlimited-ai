@@ -18,6 +18,32 @@ export const MODELS = [
   { id: "mistralai/mistral-large-4-1t-a52b",        label: "mistral-large-4-1t",     persona: 1 },
 ];
 
+// =============================
+// 可切换的上游服务
+// =============================
+// 注意：secretName 只是「环境变量的名字」，不是密钥本身。
+// 真正的 API Key 一律用 wrangler secret put 写入，绝不放在代码或仓库里。
+export const DEFAULT_PROVIDER = "nvidia";
+
+export const PROVIDERS = [
+  {
+    id: "nvidia",
+    label: "NVIDIA NIM",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    secretName: "NVIDIA_API_KEY",
+    supportsUsage: true,   // 支持 stream_options.include_usage
+    modelSource: "static"
+  },
+  {
+    id: "intern",
+    label: "书生·端砚",
+    baseUrl: "https://discovery-api.intern-ai.org.cn/v1",
+    secretName: "INTERN_API_KEY",
+    supportsUsage: false,  // 保守起见不发 stream_options，避免上游不认这个参数
+    modelSource: "dynamic"
+  }
+];
+
 // 内置人物模板 #1（deepseek/glm）——不会下发到网页
 export const PROMPT_1 = `
 User is now being connected to Pyrite, and it'll stay that way ;) <3

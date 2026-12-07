@@ -11,6 +11,7 @@
   const spacerEl = $("bottom-spacer");
 
   const modelSel = $("modelSel");
+  const providerSel = $("providerSel");
   const personaToggle = $("personaToggle");
   const settingsBtn = $("settingsBtn");
   const sendBtn = $("sendBtn");
@@ -50,8 +51,9 @@
   const donateClose = $("donateClose");
 
   const MODELS = (window.APP_MODELS || [
-    { id: "openai/gpt-oss-120b", label: "gpt-oss-120b" },
+    { id: "z-ai/glm-5.3-flash", label: "glm-5.3-flash" },
   ]);
+  const PROVIDERS = (window.APP_PROVIDERS || [{ id: "nvidia", label: "NVIDIA NIM" }]);
 
   // ====== 附件限制 ======
   const MAX_FILES = 3;
@@ -63,6 +65,7 @@
   const TEXT_MIME = /^(text\/|application\/(json|xml|x-yaml|yaml|x-sh|x-httpd-php|sql|javascript|typescript|x-javascript|x-python|x-ruby|x-shellscript|toml|rtf))/i;
 
   const LS_MODEL = "cfw_model";
+  const LS_PROVIDER = "cfw_provider";
   const LS_USE_BUILTIN = "cfw_use_builtin";      // "1"=😈, "0"=😇
   const LS_HISTORY_ENABLED = "cfw_history_enabled";
   const LS_CHAT_SESSION = "cfw_chat_session_v1";
@@ -96,6 +99,14 @@
   let presetEnabled = (localStorage.getItem(LS_PRESET_ENABLED) ?? "1") === "1";
   let presets = presetEnabled ? loadPresets() : [];
   let activePresetId = presetEnabled ? (localStorage.getItem(LS_ACTIVE_PRESET) || "") : "";
+
+  // 当前服务商：每个服务商各自记住上次选的模型
+  let currentProvider = localStorage.getItem(LS_PROVIDER) || window.APP_DEFAULT_PROVIDER || "nvidia";
+  if (!PROVIDERS.some((p) => p.id === currentProvider)) currentProvider = PROVIDERS[0].id;
+
+  function modelKeyFor(providerId) {
+    return providerId === "nvidia" ? LS_MODEL : `${LS_MODEL}_${providerId}`;
+  }
 
   // ===== 小工具 =====
   let toastTimer = 0;
@@ -449,21 +460,96 @@
     } catch {}
   }
 
-  function initModels() {
+  // ===== 服务商 / 模型下拉 =====
+  function renderProviderSelect() {
+    providerSel.innerHTML = "";
+    for (const p of PROVIDERS) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label;
+      providerSel.appendChild(opt);
+    }
+    providerSel.value = currentProvider;
+
+    providerSel.addEventListener("change", () => {
+      applyProvider(providerSel.value);
+    });
+  }
+
+  function renderModelOptions(models, fallbackId, providerId) {
     modelSel.innerHTML = "";
-    for (const m of MODELS) {
+
+    if (!models.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "无可用模型";
+      modelSel.appendChild(opt);
+      modelSel.disabled = true;
+      return;
+    }
+
+    modelSel.disabled = false;
+    for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.label;
+      opt.textContent = m.label || m.id;
       modelSel.appendChild(opt);
     }
 
-    const saved = localStorage.getItem(LS_MODEL);
-    modelSel.value = (saved && MODELS.some((m) => m.id === saved)) ? saved : MODELS[0].id;
+    const key = modelKeyFor(providerId);
+    const saved = localStorage.getItem(key);
+    const picked = models.some((m) => m.id === saved)
+      ? saved
+      : (models.some((m) => m.id === fallbackId) ? fallbackId : models[0].id);
+    modelSel.value = picked;
+    localStorage.setItem(key, picked);
+  }
 
+  async function applyProvider(providerId) {
+    const p = PROVIDERS.find((x) => x.id === providerId);
+    if (!p) return;
+
+    currentProvider = providerId;
+    localStorage.setItem(LS_PROVIDER, providerId);
+    providerSel.value = providerId;
+
+    // NVIDIA 用后端下发的静态表，初始化时不需要额外请求
+    if (p.id === "nvidia") {
+      renderModelOptions(MODELS, window.APP_DEFAULT_MODEL || MODELS[0]?.id, p.id);
+      return;
+    }
+
+    modelSel.innerHTML = "";
+    const loading = document.createElement("option");
+    loading.value = "";
+    loading.textContent = "模型加载中…";
+    modelSel.appendChild(loading);
+    modelSel.disabled = true;
+
+    try {
+      const res = await fetch(`/api/models?provider=${encodeURIComponent(providerId)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      }
+      renderModelOptions(data.models || [], data.defaultModel, providerId);
+      toast(`已切换到 ${p.label}，可用 ${(data.models || []).length} 个模型`);
+    } catch (err) {
+      modelSel.innerHTML = "";
+      const failed = document.createElement("option");
+      failed.value = "";
+      failed.textContent = "模型不可用";
+      modelSel.appendChild(failed);
+      toast(`${p.label} 模型加载失败：${(err && err.message) || err}`);
+    }
+  }
+
+  function initModels() {
+    renderProviderSelect();
     modelSel.addEventListener("change", () => {
-      localStorage.setItem(LS_MODEL, modelSel.value);
+      localStorage.setItem(modelKeyFor(currentProvider), modelSel.value);
     });
+    applyProvider(currentProvider);
   }
 
   // ===== 持续提示预设 =====
@@ -978,6 +1064,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: modelSel.value,
+          provider: currentProvider,
           use_builtin_persona: useBuiltin,
           custom_system_prompt: customPrompt,
           persistent_prompt: activePreset ? activePreset.content : "",
@@ -1089,6 +1176,11 @@
 
     const typed = inputEl.value.trim();
     if (!typed && !pendingFiles.length) return;
+
+    if (!modelSel.value) {
+      toast("当前服务商没有可用模型，请检查 API Key 或切换服务商");
+      return;
+    }
 
     hideUndo();
 

@@ -44,6 +44,7 @@ const ASSETS = {
 
 const env = {
   NVIDIA_API_KEY: process.env.NVIDIA_API_KEY || "",
+  INTERN_API_KEY: process.env.INTERN_API_KEY || "",
   ASSETS
 };
 

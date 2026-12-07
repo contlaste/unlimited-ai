@@ -81,7 +81,25 @@ function boot() {
   let defaultStream = () => makeStreamResponse(sseChunks(["Hello", " world"]));
 
   win.fetch = async (url, init) => {
-    requests.push({ url, body: JSON.parse(init.body) });
+    const u = String(url);
+
+    // 切换服务商时会先问一次模型目录
+    if (u.includes("/api/models")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          provider: "intern",
+          models: [
+            { id: "intern-s2", label: "intern-s2" },
+            { id: "intern-s3-flash", label: "intern-s3-flash" }
+          ],
+          defaultModel: "intern-s2"
+        })
+      };
+    }
+
+    requests.push({ url: u, body: JSON.parse(init.body) });
     if (typeof nextResponse === "function") return nextResponse();
     return defaultStream();
   };
@@ -90,6 +108,11 @@ function boot() {
     { id: "test/model-a", label: "model-a" },
     { id: "test/model-b", label: "model-b" }
   ];
+  win.APP_PROVIDERS = [
+    { id: "nvidia", label: "NVIDIA NIM" },
+    { id: "intern", label: "书生·端砚" }
+  ];
+  win.APP_DEFAULT_PROVIDER = "nvidia";
 
   win.eval(sseSrc);
   win.eval(docsSrc);
@@ -530,6 +553,62 @@ await ok("顶栏「管理预设」直接打开设置面板", () => {
   sel.dispatchEvent(new win.Event("change", { bubbles: true }));
   assert.equal(doc.getElementById("settingsMask").style.display, "flex");
   assert.ok(doc.getElementById("presetCard"), "预设卡片存在");
+});
+
+await ok("服务商下拉渲染且默认 NVIDIA", () => {
+  const { doc } = boot();
+  const providers = Array.from(doc.querySelectorAll("#providerSel option")).map((o) => o.value);
+  assert.deepEqual(providers, ["nvidia", "intern"]);
+  assert.equal(doc.getElementById("providerSel").value, "nvidia");
+  assert.equal(doc.getElementById("modelSel").value, "test/model-a");
+});
+
+await ok("切换到书生·端砚：模型列表与请求都跟着变", async () => {
+  const { win, doc, requests } = boot();
+  const sel = doc.getElementById("providerSel");
+  sel.value = "intern";
+  sel.dispatchEvent(new win.Event("change", { bubbles: true }));
+  await sleep(60);
+
+  const models = Array.from(doc.querySelectorAll("#modelSel option")).map((o) => o.value);
+  assert.deepEqual(models, ["intern-s2", "intern-s3-flash"]);
+  assert.equal(doc.getElementById("modelSel").value, "intern-s2");
+
+  await sendText(win, doc, "你好");
+  assert.equal(requests[0].body.provider, "intern");
+  assert.equal(requests[0].body.model, "intern-s2");
+});
+
+await ok("切回 NVIDIA 恢复静态模型表", async () => {
+  const { win, doc, requests } = boot();
+  const sel = doc.getElementById("providerSel");
+
+  sel.value = "intern";
+  sel.dispatchEvent(new win.Event("change", { bubbles: true }));
+  await sleep(60);
+
+  sel.value = "nvidia";
+  sel.dispatchEvent(new win.Event("change", { bubbles: true }));
+  await sleep(20);
+
+  const models = Array.from(doc.querySelectorAll("#modelSel option")).map((o) => o.value);
+  assert.deepEqual(models, ["test/model-a", "test/model-b"]);
+
+  await sendText(win, doc, "hi");
+  assert.equal(requests[0].body.provider, "nvidia");
+  assert.equal(requests[0].body.model, "test/model-a");
+});
+
+await ok("模型不可用时不会发出空模型请求", () => {
+  const { win, doc, requests } = boot();
+  const modelSel = doc.getElementById("modelSel");
+  modelSel.innerHTML = '<option value="">无可用模型</option>';
+  modelSel.value = "";
+
+  doc.getElementById("msg").value = "hi";
+  doc.getElementById("sendBtn").dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+  assert.equal(requests.length, 0);
+  assert.match(doc.getElementById("toast").textContent, /没有可用模型/);
 });
 
 console.log(`\n${passed} 项通过${failures.length ? "，失败：" + failures.join(" / ") : ""}\n`);

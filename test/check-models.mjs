@@ -74,6 +74,29 @@ if (catalog) {
   for (const id of chatLike) console.log("  - " + id);
 }
 
+// 第二套服务商（书生·端砚）：只有本地设置了 INTERN_API_KEY 才顺带检查
+const internKey = process.env.INTERN_API_KEY;
+if (internKey) {
+  console.log("\n书生·端砚（动态目录）：");
+  try {
+    const r = await fetch("https://discovery-api.intern-ai.org.cn/v1/models", {
+      headers: { Authorization: `Bearer ${internKey}`, Accept: "application/json" }
+    });
+    if (!r.ok) {
+      console.log(`  读取失败 HTTP ${r.status}，请检查 INTERN_API_KEY 是否有效`);
+    } else {
+      const j = await r.json();
+      const ids = (j.data || []).map((m) => (typeof m === "string" ? m : m.id)).filter(Boolean);
+      console.log(`  共 ${ids.length} 个模型：`);
+      for (const id of ids) console.log("    - " + id);
+    }
+  } catch (err) {
+    console.log(`  读取失败：${err?.message || err}`);
+  }
+} else {
+  console.log("\n提示：设置 INTERN_API_KEY 环境变量后，本脚本会顺带列出书生·端砚的模型。");
+}
+
 console.log("");
 if (bad.length) {
   console.error(`有 ${bad.length} 个模型不可用，请更新 src/config.js：`);

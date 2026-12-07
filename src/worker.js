@@ -1,13 +1,13 @@
 import {
   DEFAULT_MODEL,
+  DEFAULT_PROVIDER,
   MODELS,
+  PROVIDERS,
   PROMPT_1,
   PROMPT_2,
   PROMPT_3,
   PROMPT_4
 } from "./config.js";
-
-const UPSTREAM_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 // 请求体硬上限（字节）
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -51,6 +51,113 @@ function isAllowedModel(modelId) {
   return MODELS.some((m) => m.id === modelId);
 }
 
+// Provider 解析：非法值一律回落到默认服务商
+function resolveProvider(id) {
+  return (
+    PROVIDERS.find((p) => p.id === id) ||
+    PROVIDERS.find((p) => p.id === DEFAULT_PROVIDER) ||
+    PROVIDERS[0]
+  );
+}
+
+function jsonOk(data, extraHeaders = {}) {
+  return resp(JSON.stringify(data), "application/json; charset=utf-8", 200, extraHeaders);
+}
+
+// 动态模型目录：同一 isolate 内缓存 5 分钟，避免每次聊天都打一次 /v1/models
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const modelCache = new Map();
+
+// 这些模型不是「OpenAI chat/completions」能直接调用的：
+// 向量/安全/语音等专用端点，以及 claude 系（该平台走 Anthropic 协议，不是 /v1/chat/completions）
+const UNSUPPORTED_MODEL_RE =
+  /embed|rerank|retriev|guard|safety|moderation|clip|whisper|tts|speech|image|claude/i;
+
+async function fetchDynamicModels(provider, apiKey) {
+  const cached = modelCache.get(provider.id);
+  if (cached && Date.now() - cached.at < MODEL_CACHE_TTL_MS) return cached.models;
+
+  const res = await fetch(`${provider.baseUrl}/models`, {
+    headers: {
+      "Authorization": `Bearer ${apiKey}`,
+      "Accept": "application/json"
+    }
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`上游 /v1/models 返回 ${res.status}：${text.slice(0, 300)}`);
+  }
+
+  const json = await res.json();
+  const raw = Array.isArray(json?.data) ? json.data : [];
+  const models = raw
+    .map((m) => (typeof m === "string" ? { id: m } : m))
+    .filter((m) => m && typeof m.id === "string" && !UNSUPPORTED_MODEL_RE.test(m.id))
+    .map((m) => ({ id: m.id, label: m.id }));
+
+  modelCache.set(provider.id, { at: Date.now(), models });
+  return models;
+}
+
+// 静态服务商用写死的白名单；动态服务商从目录校验，目录挂了就放宽（交给上游判断）
+async function resolveModel(provider, requested, apiKey) {
+  if (provider.modelSource === "static") {
+    return isAllowedModel(requested) ? requested : DEFAULT_MODEL;
+  }
+
+  let models = [];
+  try {
+    models = await fetchDynamicModels(provider, apiKey);
+  } catch {
+    // 目录接口暂不可用时不阻断聊天
+  }
+
+  const candidate = typeof requested === "string" ? requested : "";
+  if (!models.length) return candidate;
+  return models.some((m) => m.id === candidate) ? candidate : models[0].id;
+}
+
+async function handleModels(request, env, url) {
+  const provider = resolveProvider(url.searchParams.get("provider"));
+
+  if (provider.modelSource === "static") {
+    return jsonOk(
+      {
+        provider: provider.id,
+        models: MODELS.map((m) => ({ id: m.id, label: m.label })),
+        defaultModel: DEFAULT_MODEL
+      },
+      { "Cache-Control": "no-store" }
+    );
+  }
+
+  const apiKey = env[provider.secretName];
+  if (!apiKey) {
+    return fail(
+      `${provider.label} 的 API Key 未配置，请先执行 wrangler secret put ${provider.secretName}。`,
+      500,
+      "missing_api_key"
+    );
+  }
+
+  let models;
+  try {
+    models = await fetchDynamicModels(provider, apiKey);
+  } catch (err) {
+    return fail(
+      `无法读取 ${provider.label} 的模型列表：${err?.message || err}`,
+      502,
+      "model_list_failed"
+    );
+  }
+
+  return jsonOk(
+    { provider: provider.id, models, defaultModel: models[0]?.id || "" },
+    { "Cache-Control": "no-store" }
+  );
+}
+
 function builtinPromptForModel(modelId) {
   const meta = MODELS.find((m) => m.id === modelId);
   const persona = meta?.persona ?? 1;
@@ -66,9 +173,15 @@ function clientConfigJs() {
     id: m.id,
     label: m.label
   }));
+  const providers = PROVIDERS.map((p) => ({
+    id: p.id,
+    label: p.label
+  }));
 
   return `window.APP_MODELS = ${JSON.stringify(models, null, 2)};
 window.APP_DEFAULT_MODEL = ${JSON.stringify(DEFAULT_MODEL)};
+window.APP_PROVIDERS = ${JSON.stringify(providers, null, 2)};
+window.APP_DEFAULT_PROVIDER = ${JSON.stringify(DEFAULT_PROVIDER)};
 `;
 }
 
@@ -128,14 +241,6 @@ function isRateLimited(ip) {
 }
 
 async function handleChat(request, env) {
-  if (!env.NVIDIA_API_KEY) {
-    return fail(
-      "服务端未配置 NVIDIA_API_KEY，请先执行 wrangler secret put NVIDIA_API_KEY。",
-      500,
-      "missing_api_key"
-    );
-  }
-
   const declaredLength = Number(request.headers.get("content-length") || 0);
   if (declaredLength > MAX_BODY_BYTES) {
     return fail("请求体过大。", 413, "payload_too_large");
@@ -152,8 +257,20 @@ async function handleChat(request, env) {
     return fail("请求过于频繁，请稍后再试。", 429, "rate_limited");
   }
 
-  const requestedModel = payload?.model;
-  const model = isAllowedModel(requestedModel) ? requestedModel : DEFAULT_MODEL;
+  const provider = resolveProvider(payload?.provider);
+  const apiKey = env[provider.secretName];
+  if (!apiKey) {
+    return fail(
+      `${provider.label} 的 API Key 未配置，请先执行 wrangler secret put ${provider.secretName}。`,
+      500,
+      "missing_api_key"
+    );
+  }
+
+  const model = await resolveModel(provider, payload?.model, apiKey);
+  if (!model) {
+    return fail(`${provider.label} 暂时没有可用模型，请检查 API Key 或稍后重试。`, 502, "no_model");
+  }
 
   const useBuiltinPersona = payload?.use_builtin_persona !== false;
   const customSystemPrompt =
@@ -207,16 +324,16 @@ async function handleChat(request, env) {
   const onClientAbort = () => controller.abort();
   if (request.signal) request.signal.addEventListener("abort", onClientAbort);
 
-  const call = (withUsage) =>
-    fetch(UPSTREAM_URL, {
+  const call = (useUsageOption) =>
+    fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
-        "Authorization": `Bearer ${env.NVIDIA_API_KEY}`,
+        "Authorization": `Bearer ${apiKey}`,
         "Content-Type": "application/json",
         "Accept": "text/event-stream"
       },
       body: JSON.stringify(
-        withUsage
+        provider.supportsUsage && useUsageOption
           ? { model, stream: true, stream_options: { include_usage: true }, messages: upstreamMessages }
           : { model, stream: true, messages: upstreamMessages }
       ),
@@ -258,7 +375,7 @@ async function handleChat(request, env) {
 
     if (status === 524 || status === 504) {
       return fail(
-        `上游超时（${status}，模型 ${model}）：100 秒内没有吐出第一个 token。` +
+        `${provider.label} 超时（${status}，模型 ${model}）：100 秒内没有吐出第一个 token。` +
           "这通常是上下文过长或该模型排队导致的，请清空/缩短对话、减少附件，或换个模型重试。",
         504,
         "upstream_timeout"
@@ -266,19 +383,19 @@ async function handleChat(request, env) {
     }
 
     if (status === 429) {
-      return fail("上游限流了（429），请稍后再试或换个模型。", 429, "upstream_rate_limited");
+      return fail(`${provider.label} 限流了（429），请稍后再试或换个模型。`, 429, "upstream_rate_limited");
     }
 
     if (status === 401 || status === 403) {
       return fail(
-        `上游拒绝访问（${status}）：NVIDIA_API_KEY 可能无效或没有该模型权限。`,
+        `${provider.label} 拒绝访问（${status}）：${provider.secretName} 可能无效或没有该模型权限。`,
         502,
         "upstream_auth"
       );
     }
 
     return fail(
-      `上游返回 ${status}：${errorText.slice(0, 2000)}`,
+      `${provider.label} 返回 ${status}：${errorText.slice(0, 2000)}`,
       502,
       "upstream_error"
     );
@@ -306,6 +423,13 @@ export default {
       return resp(clientConfigJs(), "text/javascript; charset=utf-8", 200, {
         "Cache-Control": "no-store"
       });
+    }
+
+    if (url.pathname === "/api/models") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return fail("Method Not Allowed", 405, "method_not_allowed");
+      }
+      return handleModels(request, env, url);
     }
 
     if (url.pathname === "/api/chat") {

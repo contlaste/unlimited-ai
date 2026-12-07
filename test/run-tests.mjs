@@ -97,9 +97,32 @@ let captured = null;
 let upstreamStatus = 200;
 let nextResponses = [];
 const calls = [];
+const modelCalls = [];
+
+// 端砚 /v1/models 的模拟响应：包含普通模型 + 应被过滤的 embedding / claude 模型
+const MOCK_INTERN_IDS = [
+  "intern-s2",
+  "internlm/intern-s3-flash",
+  "text-embedding-3-large",
+  "claude-sonnet-4-5",
+  "whisper-large-v3"
+];
 
 globalThis.fetch = async (url, init) => {
-  captured = { url: String(url), init };
+  const u = String(url);
+
+  if (u.endsWith("/models")) {
+    modelCalls.push(u);
+    return new Response(
+      JSON.stringify({
+        object: "list",
+        data: MOCK_INTERN_IDS.map((id) => ({ id, object: "model" }))
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  }
+
+  captured = { url: u, init };
   calls.push(captured);
 
   if (nextResponses.length) {
@@ -115,6 +138,12 @@ globalThis.fetch = async (url, init) => {
 };
 
 const env = {
+  NVIDIA_API_KEY: "test-key",
+  INTERN_API_KEY: "intern-test-key",
+  ASSETS: { fetch: async () => new Response("asset", { status: 200 }) }
+};
+
+const envNoIntern = {
   NVIDIA_API_KEY: "test-key",
   ASSETS: { fetch: async () => new Response("asset", { status: 200 }) }
 };
@@ -455,6 +484,89 @@ await ok("上下文总量上限 40 万字", async () => {
   assert.ok(total <= 400000, "总量应 <= 40 万字，实际 " + total);
   assert.ok(sent.length >= 45 && sent.length <= 55, "应裁到 50 条上下，实际 " + sent.length);
   assert.equal(sent[sent.length - 1].content, "最后一句");
+});
+
+await ok("/api/models 返回 NVIDIA 静态模型表", async () => {
+  const res = await worker.fetch(new Request("https://example.com/api/models?provider=nvidia"), env);
+  assert.equal(res.status, 200);
+  const j = await res.json();
+  assert.equal(j.provider, "nvidia");
+  assert.equal(j.models.length, MODELS.length);
+  assert.equal(j.defaultModel, DEFAULT_MODEL);
+});
+
+await ok("/api/models 从端砚动态拉模型并过滤非 chat 项", async () => {
+  const res = await worker.fetch(new Request("https://example.com/api/models?provider=intern"), env);
+  assert.equal(res.status, 200);
+  const j = await res.json();
+  assert.deepEqual(j.models.map((m) => m.id), ["intern-s2", "internlm/intern-s3-flash"]);
+  assert.equal(j.defaultModel, "intern-s2");
+  assert.ok(modelCalls.some((u) => u.includes("discovery-api.intern-ai.org.cn")));
+});
+
+await ok("/api/models 不支持 POST", async () => {
+  const res = await worker.fetch(
+    new Request("https://example.com/api/models", { method: "POST" }),
+    env
+  );
+  assert.equal(res.status, 405);
+});
+
+await ok("未配置 INTERN_API_KEY 时提示对应 secret 名", async () => {
+  const res = await worker.fetch(
+    chatRequest({ provider: "intern", model: "intern-s2", messages: [{ role: "user", content: "x" }] }),
+    envNoIntern
+  );
+  assert.equal(res.status, 500);
+  const j = await res.json();
+  assert.equal(j.error.code, "missing_api_key");
+  assert.match(j.error.message, /INTERN_API_KEY/);
+});
+
+await ok("切换到书生·端砚：URL / Key / 请求体都正确", async () => {
+  const res = await worker.fetch(
+    chatRequest({ provider: "intern", model: "intern-s2", messages: [{ role: "user", content: "x" }] }),
+    env
+  );
+  assert.equal(res.status, 200);
+  assert.ok(captured.url.startsWith("https://discovery-api.intern-ai.org.cn/v1/"));
+  assert.equal(captured.init.headers.Authorization, "Bearer intern-test-key");
+  const body = JSON.parse(captured.init.body);
+  assert.equal(body.model, "intern-s2");
+  assert.equal(body.stream, true);
+  assert.equal(body.stream_options, undefined, "端砚不该发 include_usage");
+  assert.equal(body.messages[0].role, "system", "内置人格仍然生效");
+});
+
+await ok("非法 provider 回落到 NVIDIA", async () => {
+  await worker.fetch(
+    chatRequest({ provider: "not-exist", model: MODELS[0].id, messages: [{ role: "user", content: "x" }] }),
+    env
+  );
+  assert.ok(captured.url.startsWith("https://integrate.api.nvidia.com/"));
+  assert.equal(captured.init.headers.Authorization, "Bearer test-key");
+});
+
+await ok("端砚 401 时提示正确的服务商与 secret 名", async () => {
+  nextResponses = [new Response("invalid API key", { status: 401 })];
+  const res = await worker.fetch(
+    chatRequest({ provider: "intern", model: "intern-s2", messages: [{ role: "user", content: "x" }] }),
+    env
+  );
+  assert.equal(res.status, 502);
+  const j = await res.json();
+  assert.equal(j.error.code, "upstream_auth");
+  assert.match(j.error.message, /书生·端砚/);
+  assert.match(j.error.message, /INTERN_API_KEY/);
+});
+
+await ok("config.js 下发服务商列表且不泄露密钥", async () => {
+  const res = await worker.fetch(new Request("https://example.com/config.js"), env);
+  const js = await res.text();
+  assert.match(js, /window\.APP_PROVIDERS/);
+  assert.match(js, /书生·端砚/);
+  assert.match(js, /window\.APP_DEFAULT_PROVIDER/);
+  assert.doesNotMatch(js, /intern-test-key|test-key/);
 });
 
 await ok("触发限流返回 429", async () => {
