@@ -9,6 +9,28 @@ import worker from "./src/worker.js";
 const ROOT = fileURLToPath(new URL("./public/", import.meta.url));
 const PORT = Number(process.env.PORT || 8788);
 
+// 读取 .dev.vars（KEY=value 每行一条，已 gitignore），进程环境变量优先
+async function loadDevVars() {
+  try {
+    const text = await readFile(fileURLToPath(new URL("./.dev.vars", import.meta.url)), "utf8");
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq < 0) continue;
+      const key = line.slice(0, eq).trim();
+      let val = line.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && !(key in process.env)) process.env[key] = val;
+    }
+  } catch {
+    // 没有 .dev.vars 是正常的
+  }
+}
+await loadDevVars();
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
